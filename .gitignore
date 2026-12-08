@@ -1,0 +1,9 @@
+out/
+tmp/
+results*/
+progress_*.txt
+*.jfr
+*.aot
+__pycache__/
+.idea/
+*.iml
