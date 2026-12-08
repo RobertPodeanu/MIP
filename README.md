@@ -2,6 +2,8 @@
 
 Proiectul demonstrativ pentru articolul **„Analiza impactului Garbage Collector-ului și a compilatorului JIT asupra stabilității cadrelor (frame time) în jocurile dezvoltate în Java”**.
 
+Articolul: [`articol/MIP.pdf`](articol/MIP.pdf) (sursele LaTeX și figurile sunt în același folder).
+
 Este o simulare de joc 2D de tip *bullet hell*: mii de inamici se deplasează și trag, jucătorul trage în spirală, iar gloanțele, particulele și evenimentele sunt create și distruse continuu. Programul măsoară durata fiecărui cadru și o salvează în CSV. Rulând aceeași simulare cu diferiți Garbage Collectori și moduri de compilare, se vede cum afectează fiecare **sacadările** jocului.
 
 ## Cerințe

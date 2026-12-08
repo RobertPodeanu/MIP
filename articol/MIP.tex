@@ -1,0 +1,830 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[romanian]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+\setlength{\emergencystretch}{2em}
+\addto\captionsromanian{\renewcommand{\refname}{Referințe}}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{green!40!black},
+  stringstyle=\color{orange!70!black},
+  frame=single,
+  breaklines=true,
+  columns=fullflexible,
+  showstringspaces=false,
+  literate={ă}{{\u{a}}}1 {â}{{\^{a}}}1 {î}{{\^{\i}}}1
+           {ș}{{\textcommabelow{s}}}1 {ț}{{\textcommabelow{t}}}1
+           {Ă}{{\u{A}}}1 {Â}{{\^{A}}}1 {Î}{{\^{I}}}1
+           {Ș}{{\textcommabelow{S}}}1 {Ț}{{\textcommabelow{T}}}1
+           {ş}{{\c{s}}}1 {ţ}{{\c{t}}}1
+}
+
+\title{Analiza impactului Garbage Collector-ului și a compilatorului JIT asupra stabilității cadrelor (frame time) în jocurile dezvoltate în Java}
+\author{{Podeanu Robert-Ionut}\\
+  \small Medii și Instrumente de Programare\\
+  \small{Facultatea de Matematica si Informatica, profil Informatica, Universitatea Transilvania din Brasov}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Jocurile video impun constrângeri stricte de timp: la 60 de cadre pe secundă,
+fiecare cadru trebuie produs în cel mult 16,67~ms. Pe Mașina Virtuală Java (JVM),
+două mecanisme pot încălca această limită fără ca programatorul să le controleze direct:
+pauzele introduse de colectorul de memorie (Garbage Collector, GC) și
+compilarea dinamică a codului de către compilatorul Just-In-Time (JIT).
+Acest articol analizează experimental efectul lor asupra stabilității cadrelor
+într-o simulare de joc 2D cu mii de entități, scrisă în Java.
+Comparăm colectorii G1, Parallel, ZGC generațional și Shenandoah în Java~25,
+faza de \emph{warm-up} a JIT-ului (inclusiv cache-ul AOT din Project Leyden) și
+efectul tehnicii \emph{object pooling}, pe baza a 300 de rulări și folosind ca
+metrici timpul mediu de cadru, percentilele p99/p99,9 și ,,1\% low FPS''.
+Colectorii concurenți reduc pauza maximă de la 5--8~ms la sub 1~ms și p99,9 cu
+28--39\% față de G1, fără cost vizibil în timpul mediu de cadru la sarcină moderată;
+la sarcină mare, G1 devine cu 43\% mai lent decât Parallel. Object pooling reduce
+timpul mediu de cadru cu aproximativ 70\%, mai mult decât orice schimbare de colector,
+iar warm-up-ul JIT durează doar aproximativ 2~s.
+\end{abstract}
+
+\noindent\textbf{Cuvinte cheie:} Java, JVM, garbage collection, compilare JIT, frame time, jocuri, profiling
+
+\section{Introducere și motivație}
+\label{sec:intro}
+
+Java este folosit în dezvoltarea de jocuri mai des decât s-ar crede: cel mai
+cunoscut exemplu este \emph{Minecraft: Java Edition}, iar biblioteci precum
+libGDX~\cite{libgdx} și jMonkeyEngine permit dezvoltarea de jocuri 2D și 3D
+multi-platformă. Totuși, Java are reputația de a fi ,,nepotrivit'' pentru jocuri
+din cauza sacadărilor (\emph{stutter}) ocazionale.
+
+Spre deosebire de aplicațiile server, unde contează în principal
+\emph{throughput}-ul mediu, la un joc contează \textbf{constanța} timpului de cadru.
+Un joc care rulează în medie la 120~FPS, dar care are o pauză de 80~ms la fiecare
+câteva secunde, este perceput de jucător ca fiind mai prost decât unul care
+rulează constant la 60~FPS. Din acest motiv, media nu este o metrică suficientă:
+sunt necesare percentile înalte (p99, p99,9) și metrici specifice industriei
+precum ,,1\% low FPS''.
+
+Pe JVM, două surse principale de variabilitate scapă controlului direct
+al programatorului:
+\begin{enumerate}
+  \item \textbf{Garbage Collector-ul}, care poate opri firele aplicației
+        (pauze \emph{stop-the-world}) pentru a elibera memoria;
+  \item \textbf{compilatorul JIT}, care la pornire execută codul interpretat
+        și îl compilează treptat, ceea ce face ca primele secunde de joc să
+        fie mai lente și mai instabile (\emph{warm-up}).
+\end{enumerate}
+
+În ultimii ani, JVM-ul a primit colectori cu pauze foarte mici, precum
+ZGC~\cite{jep333}, devenit generațional în Java~21~\cite{jep439}, și
+Shenandoah~\cite{jep189}, iar întrebarea dacă aceștia elimină practic
+problema sacadărilor în jocuri merită o verificare experimentală.
+
+\paragraph{Lucrări similare.}
+Costul colectării automate a memoriei a fost studiat pe larg. Hertz și
+Berger~\cite{hertz2005} au arătat că un GC poate egala performanța gestionării
+manuale a memoriei doar dacă dispune de un heap de câteva ori mai mare decât
+strictul necesar, ceea ce explică compromisul dintre memorie și performanță
+pe care îl observăm și în jocuri. Bacon et al.~\cite{bacon2003} au propus
+colectorul Metronome pentru sisteme de timp real, introducând ideea că un GC
+trebuie evaluat după \emph{utilizarea minimă garantată} a procesorului de către
+aplicație, nu doar după pauza maximă. Pe partea de metodologie, suita DaCapo~\cite{dacapo2006}
+și lucrarea lui Georges et al.~\cite{georges2007} au arătat cât de ușor se obțin
+concluzii greșite din măsurători Java nerepetate sau făcute în faza de warm-up.
+Aceste studii folosesc însă aplicații de tip batch sau server, măsurate prin
+throughput sau latența cererilor. Lucrarea de față aplică aceleași principii
+unui scenariu interactiv, în care unitatea de măsură este cadrul.
+
+\paragraph{Întrebări de cercetare.}
+\begin{itemize}
+  \item[\textbf{Q1.}] Cum influențează alegerea colectorului (G1, Parallel, ZGC, Shenandoah)
+        distribuția timpilor de cadru într-un joc cu multe alocări de obiecte?
+  \item[\textbf{Q2.}] Cât durează faza de warm-up a JIT-ului și cât de mult afectează
+        primele secunde de joc?
+  \item[\textbf{Q3.}] Ce cost în timpul mediu de cadru au colectorii cu pauze mici
+        în schimbul latenței reduse?
+  \item[\textbf{Q4.}] Cât de mult reduc tehnicile de programare ,,prietenoase cu GC-ul''
+        (de exemplu \emph{object pooling}) problema, independent de colector?
+\end{itemize}
+
+\paragraph{Contribuții.} Lucrarea aduce următoarele:
+\begin{itemize}
+  \item o simulare de joc 2D open-source, configurabilă ca număr de entități și ca
+        stil de alocare a memoriei, gândită special pentru măsurarea timpului de cadru;
+  \item un set de scripturi care rulează automat toate configurațiile JVM și
+        generează tabelele și graficele din acest articol, astfel încât rezultatele
+        să poată fi reproduse pe orice mașină;
+  \item o comparație a celor patru colectori din Java~25 și a fazei de warm-up a JIT-ului,
+        folosind metrici specifice jocurilor (p99, p99,9, 1\% low FPS) în locul mediei;
+  \item recomandări practice pentru dezvoltatorii de jocuri în Java privind alegerea
+        colectorului și stilul de programare.
+\end{itemize}
+
+Restul articolului este organizat astfel: Secțiunea~\ref{sec:arhitectura} descrie
+mecanismele JVM implicate, Secțiunea~\ref{sec:metodologie} prezintă aplicația
+demonstrativă și protocolul de măsurare, Secțiunea~\ref{sec:rezultate} analizează
+rezultatele, iar secțiunile~\ref{sec:limitari} și~\ref{sec:concluzii} discută
+limitările și concluziile.
+
+\section{Arhitectură și principiu de funcționare}
+\label{sec:arhitectura}
+
+\subsection{Bucla de joc și bugetul de timp al unui cadru}
+
+Orice joc rulează o buclă principală (\emph{game loop}) care, la fiecare cadru,
+citește intrările, actualizează starea lumii și desenează imaginea:
+
+\begin{lstlisting}[language=Java, caption={Structura simplificată a unei bucle de joc.}]
+while (running) {
+    long start = System.nanoTime();
+    processInput();
+    update(deltaTime);   // fizică, AI, coliziuni
+    render();            // desenare
+    long frameTime = System.nanoTime() - start;
+}
+\end{lstlisting}
+
+Timpul de cadru (\emph{frame time}) este durata unei iterații. Bugetul este
+$1000/\text{FPS}$ milisecunde: 16,67~ms la 60~FPS și 6,94~ms la 144~FPS.
+Orice pauză externă buclei (GC, compilare, sistem de operare) se adaugă direct
+la timpul cadrului în care apare.
+
+\subsection{Gestionarea memoriei în JVM}
+
+Obiectele Java sunt alocate în \emph{heap}, iar eliberarea lor este automată.
+Majoritatea colectorilor moderni se bazează pe \emph{ipoteza generațională}:
+majoritatea obiectelor mor tinere~\cite{gchandbook}. Heap-ul este împărțit
+într-o generație tânără (unde se alocă obiectele noi) și una veche (unde ajung
+obiectele care supraviețuiesc mai multor colectări). Jocurile sunt un caz tipic:
+vectori temporari, particule, proiectile și evenimente sunt create și abandonate
+la fiecare cadru.
+
+\subsection{Colectorii analizați}
+
+\begin{description}
+  \item[Parallel GC] colectează cu mai multe fire, dar oprește complet aplicația.
+        Maximizează throughput-ul, însă pauzele cresc odată cu heap-ul.
+  \item[G1 (Garbage-First)] colectorul implicit din Java~9. Împarte heap-ul în
+        regiuni și încearcă să respecte o țintă de pauză configurabilă
+        (\texttt{-XX:MaxGCPauseMillis}, implicit 200~ms)~\cite{g1paper}.
+  \item[ZGC] colector concurent care mută obiectele în timp ce aplicația rulează,
+        folosind pointeri colorați și \emph{load barriers}~\cite{jep333}.
+        Pauzele sunt sub o milisecundă, indiferent de mărimea heap-ului.
+        Varianta generațională~\cite{jep439} reduce costul pentru aplicațiile
+        cu multe obiecte de scurtă durată.
+  \item[Shenandoah] colector concurent cu obiectiv similar, care compactează
+        concurent folosind barieră de citire/scriere~\cite{jep189}.
+\end{description}
+
+Începând cu Java~23, ZGC rulează implicit în mod generațional~\cite{jep474},
+iar în Java~24 modul negenerațional a fost eliminat complet~\cite{jep490}.
+Shenandoah a primit la rândul său un mod generațional, devenit funcționalitate
+de producție în Java~25~\cite{jep521}. Astfel, pe versiunea LTS curentă
+(Java~25) toți cei patru colectori pot fi comparați în varianta generațională.
+
+Figura~\ref{fig:gcpauses} ilustrează diferența fundamentală dintre cele două
+familii de colectori din perspectiva unui joc.
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \node[anchor=east,font=\small] at (-0.2,3.0) {Parallel / G1};
+  \fill[green!45!black!35] (0,2.8) rectangle (3.0,3.2);
+  \fill[red!75]            (3.0,2.8) rectangle (4.3,3.2);
+  \fill[green!45!black!35] (4.3,2.8) rectangle (8.2,3.2);
+  \fill[red!75]            (8.2,2.8) rectangle (9.5,3.2);
+  \fill[green!45!black!35] (9.5,2.8) rectangle (12,3.2);
+  \node[font=\scriptsize,red!70!black,above] at (3.65,3.2) {pauză STW};
+  \node[font=\scriptsize,red!70!black,above] at (8.85,3.2) {pauză STW};
+
+  \node[anchor=east,font=\small] at (-0.2,1.8) {ZGC / Shenandoah};
+  \fill[green!45!black!35] (0,1.6) rectangle (12,2.0);
+  \foreach \x in {2.5,5.5,7.5,10.5}
+    \fill[red!75] (\x,1.6) rectangle (\x+0.07,2.0);
+
+  \node[anchor=east,font=\small] at (-0.2,1.0) {fire GC concurente};
+  \fill[blue!35] (2.5,0.8) rectangle (5.5,1.2);
+  \fill[blue!35] (7.5,0.8) rectangle (10.5,1.2);
+
+  \draw[-Stealth] (0,0.2) -- (12.4,0.2) node[right,font=\small] {timp};
+  \foreach \x in {0,1.5,...,12}
+    \draw (\x,0.1) -- (\x,0.3);
+  \node[font=\scriptsize,below] at (0.75,0.1) {1 cadru};
+
+  \fill[green!45!black!35] (1.5,-0.9) rectangle (1.8,-0.6);
+  \node[anchor=west,font=\scriptsize] at (1.85,-0.75) {firul jocului rulează};
+  \fill[red!75] (5.0,-0.9) rectangle (5.3,-0.6);
+  \node[anchor=west,font=\scriptsize] at (5.35,-0.75) {firul jocului este oprit};
+  \fill[blue!35] (8.8,-0.9) rectangle (9.1,-0.6);
+  \node[anchor=west,font=\scriptsize] at (9.15,-0.75) {GC lucrează concurent};
+\end{tikzpicture}}
+\caption{Schemă conceptuală: colectorii clasici opresc jocul pentru durate care pot
+depăși un cadru întreg, în timp ce colectorii concurenți opresc jocul doar pentru
+fracțiuni de milisecundă, cu prețul consumului de CPU pe alte fire.}
+\label{fig:gcpauses}
+\end{figure}
+
+\subsection{Compilarea JIT și warm-up-ul}
+
+HotSpot pornește prin a interpreta bytecode-ul. Metodele executate des sunt
+compilate întâi cu compilatorul C1 (rapid, optimizări puține)~\cite{c1paper},
+iar cele foarte des folosite sunt recompilate cu C2 (lent, optimizări
+agresive)~\cite{c2paper}. Acest mecanism se numește \emph{compilare pe niveluri}
+(\emph{tiered compilation}). Consecința pentru jocuri este că primele secunde
+rulează mai încet și mai neuniform, iar ocazional o \emph{deoptimizare}
+(când o presupunere a JIT-ului devine falsă) poate produce un vârf izolat.
+Fluxul este rezumat în Figura~\ref{fig:tiered}.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=2.5cm, >=Stealth,
+  box/.style={draw, rounded corners, align=center, minimum width=2.8cm,
+              minimum height=1cm, font=\small}]
+  \node[box, fill=gray!15]   (int) {Interpretor\\(nivel 0)};
+  \node[box, fill=blue!10,   right=of int] (c1) {C1 cu profilare\\(nivel 3)};
+  \node[box, fill=orange!20, right=of c1]  (c2) {C2 optimizat\\(nivel 4)};
+  \draw[->] (int) -- node[above,font=\scriptsize] {metodă ,,fierbinte''} (c1);
+  \draw[->] (c1)  -- node[above,font=\scriptsize] {profil suficient} (c2);
+  \draw[->, dashed, red!70!black] (c2.south) to[bend left=25]
+        node[below,font=\scriptsize] {deoptimizare (presupunere invalidată)} (int.south);
+\end{tikzpicture}
+\caption{Compilarea pe niveluri în HotSpot (simplificat). Fiecare tranziție
+consumă timp de CPU, iar codul rulează mai lent până ajunge la nivelul 4.}
+\label{fig:tiered}
+\end{figure}
+
+\paragraph{Reducerea warm-up-ului.} Există două abordări pentru eliminarea acestei faze:
+\begin{itemize}
+  \item \textbf{Project Leyden (AOT cache)}: începând cu Java~24, JVM-ul poate salva
+        într-un fișier clasele deja încărcate și legate~\cite{jep483}, iar din
+        Java~25 și profilul metodelor colectat într-o rulare de antrenament~\cite{jep515}.
+        La rularea următoare, JIT-ul pornește direct cu informațiile de profil, fără
+        a pierde optimizările C2.
+  \item \textbf{GraalVM Native Image}~\cite{nativeimage}: compilează integral programul
+        în cod nativ înainte de rulare. Warm-up-ul dispare, dar se pierd optimizările
+        bazate pe profilul real de execuție.
+\end{itemize}
+În Experimentul~2 este testată prima abordare, deoarece păstrează aceeași mașină
+virtuală și aceleași optimizări C2, deci rezultatele rămân comparabile cu restul
+configurațiilor. GraalVM Native Image rămâne o direcție viitoare (Secțiunea~\ref{sec:limitari}).
+
+\section{Metodologie și setup experimental}
+\label{sec:metodologie}
+
+\subsection{Aplicația demonstrativă}
+
+Pentru experimente a fost dezvoltată o simulare de joc 2D de tip \emph{bullet hell},
+scrisă în Java fără dependențe externe (desenarea opțională folosește Java2D).
+Într-o arenă de $1920 \times 1080$ unități, un număr configurabil de inamici
+(implicit 4000) se deplasează spre puncte aleatoare, păstrând distanța față de
+vecini, și trag spre jucător. Jucătorul trage 40 de gloanțe pe cadru în spirală.
+Fiecare lovitură generează particule, iar inamicii distruși sunt înlocuiți.
+Vecinii și coliziunile sunt determinați printr-o grilă spațială cu celule de 32 de unități.
+
+Aceeași logică de joc este implementată în două stiluri de alocare:
+\begin{itemize}
+  \item \textbf{alocare naivă} (\texttt{NaiveWorld}): vectori imutabili
+        (\texttt{record Vec2}), obiecte noi pentru fiecare glonț, particulă și
+        eveniment de lovire, grila spațială reconstruită în fiecare cadru dintr-un
+        \texttt{HashMap} cu liste noi, iar textul HUD construit prin concatenare;
+  \item \textbf{object pooling} (\texttt{PooledWorld}): toate obiectele sunt alocate
+        o singură dată la pornire și refolosite, eliminarea se face prin
+        interschimbare cu ultimul element, iar grila este stocată în vectori de
+        întregi. În regim staționar, actualizarea unui cadru nu alocă memorie.
+\end{itemize}
+
+Pentru a solicita și generația veche, ambele moduri încarcă 512~MiB de date de
+nivel cu viață lungă (,,chunk-uri'' de teren de câte 64~KiB, fiecare cu 64 de
+obiecte mici), din care 60 sunt înlocuite în fiecare secundă, ca într-un joc
+open-world în care jucătorul se deplasează. Aceste date nu pot fi refolosite,
+deci object pooling nu le influențează.
+
+Câteva decizii de proiectare asigură validitatea măsurătorilor:
+\begin{itemize}
+  \item \textbf{pas de timp fix} de 1/60~s, astfel încât fiecare rulare simulează
+        exact aceeași secvență de cadre, indiferent de colector;
+  \item \textbf{înregistrare fără alocări}: timpii sunt scriși în vectori
+        \texttt{long[]} prealocați, iar fișierul CSV este scris doar la final;
+  \item \textbf{limitare la 60~FPS prin așteptare activă}: măsurătorile preliminare
+        au arătat că \texttt{Thread.sleep} și \texttt{LockSupport.parkNanos}
+        depășesc pe Windows ținta cu până la $\approx$12~ms, ceea ce ar fi introdus
+        sacadări fără legătură cu GC-ul. Bucla așteaptă activ, ca o sincronizare V-Sync;
+  \item \textbf{ceas comun cu log-urile GC}: fiecare cadru este marcat cu timpul
+        de la pornirea JVM, același ceas folosit de \texttt{-Xlog:gc*}, astfel încât
+        pauzele GC pot fi puse în corespondență cu cadrele afectate.
+\end{itemize}
+
+Codul sursă, scripturile de rulare și de analiză și instrucțiunile sunt disponibile
+în repository-ul \url{https://github.com/RobertPodeanu/MIP}.
+
+\subsection{Metrici}
+
+Fie $t_1, t_2, \ldots, t_n$ timpii de cadru (în milisecunde) dintr-o rulare,
+iar $t_{(1)} \geq t_{(2)} \geq \ldots \geq t_{(n)}$ aceiași timpi sortați
+descrescător. Definim:
+\begin{align}
+  \text{FPS}_{\text{mediu}} &= \frac{1000 \cdot n}{\sum_{i=1}^{n} t_i}, \\
+  \text{1\% low FPS} &= \frac{1000 \cdot k}{\sum_{i=1}^{k} t_{(i)}},
+      \qquad k = \lceil 0{,}01 \cdot n \rceil, \\
+  p_q &= t_{(\lceil (1-q) \cdot n \rceil)}, \qquad q \in \{0{,}99;\ 0{,}999\}.
+\end{align}
+
+Altfel spus, 1\% low FPS este FPS-ul pe care l-ar avea jocul dacă ar rula
+permanent ca în cele mai lente 1\% dintre cadre. Această metrică este folosită
+frecvent în testele hardware pentru jocuri, deoarece reflectă mai bine decât
+media senzația de fluiditate. În literatura de specialitate apare și o a doua
+definiție (FPS-ul corespunzător percentilei 99); în acest articol se folosește
+definiția de mai sus, iar p99 este raportat separat.
+
+Pentru fiecare cadru se înregistrează două durate: \emph{timpul de lucru}
+(actualizarea stării jocului, măsurată cu \texttt{System.nanoTime()}) și
+\emph{intervalul} dintre începuturile a două cadre consecutive. Deoarece bucla este
+limitată la 60~FPS, intervalul este aproape mereu 16,67~ms și ascunde diferențele
+dintre configurații cât timp cadrul încape în buget; de aceea, tabelele și figurile
+raportează timpul de lucru, adică marja reală până la depășirea bugetului.
+Datele colectate sunt:
+\begin{itemize}
+  \item timpul fiecărui cadru, salvat în CSV;
+  \item media, p99, p99,9 și maximul timpului de cadru;
+  \item 1\% low FPS, conform definiției de mai sus;
+  \item numărul de cadre care depășesc bugetul de 16,67~ms;
+  \item numărul și durata pauzelor GC, extrase din log-urile JVM (\texttt{-Xlog:gc*}).
+\end{itemize}
+Java Flight Recorder~\cite{jfr} a fost folosit doar în faza de dezvoltare, pentru
+a identifica metodele costisitoare ale simulării, nu în timpul măsurătorilor.
+
+\subsection{Configurații testate}
+
+\begin{table}[H]
+\centering
+\caption{Configurațiile JVM comparate (Java~25 LTS).}
+\label{tab:config}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Configurație & Opțiuni JVM \\
+\midrule
+Parallel                  & \texttt{-XX:+UseParallelGC} \\
+G1 (implicit)             & \texttt{-XX:+UseG1GC} \\
+G1 ajustat                & \texttt{-XX:+UseG1GC -XX:MaxGCPauseMillis=5} \\
+ZGC (generațional)        & \texttt{-XX:+UseZGC} \\
+Shenandoah                & \texttt{-XX:+UseShenandoahGC} \\
+Shenandoah generațional   & \texttt{-XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+În Java~25, ZGC este întotdeauna generațional~\cite{jep490}, deci nu necesită
+opțiuni suplimentare. Pentru Shenandoah sunt testate ambele moduri, deoarece
+varianta generațională este nouă și nu este încă cea implicită~\cite{jep521}.
+Distribuția JDK trebuie să includă Shenandoah: unele build-uri Oracle JDK nu îl
+conțin, în timp ce Eclipse Temurin, Amazon Corretto și JetBrains Runtime (folosit aici) îl includ.
+
+Toate configurațiile folosesc aceeași dimensiune fixă de heap, 2~GiB
+(\texttt{-Xms2g}, \texttt{-Xmx2g}, \texttt{-XX:+AlwaysPreTouch}), pentru a elimina efectul
+redimensionării heap-ului și al primei atingeri a paginilor de memorie.
+Pentru Experimentul~2 se adaugă două configurații bazate pe G1:
+\texttt{g1-c1} (\texttt{-XX:TieredStopAtLevel=1}, doar compilatorul C1) și
+\texttt{g1-aot}, care folosește un cache AOT (Project Leyden) creat printr-o
+rulare de antrenament de 30~s, cu opțiunea \texttt{-XX:AOTCacheOutput} la antrenament
+și \texttt{-XX:AOTCache} la rularea măsurată.
+
+\subsection{Mediul de test}
+
+\begin{itemize}
+  \item laptop MSI Katana 15 HX, procesor Intel Core i7-14650HX (16 nuclee: 8 de
+        performanță și 8 eficiente, 24 de fire de execuție), 16~GB RAM;
+  \item Windows 11 Pro, alimentare de la rețea;
+  \item JetBrains Runtime 25.0.4 (OpenJDK~25, build \texttt{25.0.4+1-b508.27});
+  \item simularea rulează fără fereastră (fără desenare), deci placa grafică nu
+        influențează măsurătorile; aplicațiile din fundal au fost închise.
+\end{itemize}
+
+\subsection{Protocolul experimental}
+
+Pentru a obține rezultate statistic valide~\cite{georges2007}, fiecare rulare
+pornește un proces JVM nou, iar ordinea este intercalată: rularea~1 pentru toate
+configurațiile, apoi rularea~2 etc., astfel încât variațiile lente ale mașinii
+(temperatură, procese de fundal) să nu afecteze o singură configurație.
+\begin{itemize}
+  \item Experimentele 1 și 3: 6 colectori $\times$ 2 moduri de alocare,
+        10 rulări a câte 120~s;
+  \item Experimentul 2: 3 configurații $\times$ 2 moduri, 10 rulări a câte 40~s;
+  \item Experimentul 4: 6 colectori $\times$ 4 dimensiuni (2000--8000 de inamici),
+        mod naiv, 5 rulări a câte 60~s.
+\end{itemize}
+Cu excepția Experimentului~2, care studiază tocmai pornirea, primele 10~s ale
+fiecărei rulări sunt excluse din statistici. Valorile din tabele sunt medii pe
+rulări; intervalele de încredere de 95\% (distribuția $t$) apar ca bare de eroare
+în figuri și sunt incluse, pentru toate metricile, în fișierele generate de scriptul
+de analiză. În total au fost efectuate 300 de rulări, aproximativ 6,5 ore de măsurători.
+Rulările 6 și 7 ale Experimentului~1 au fost afectate de utilizarea calculatorului
+în timpul măsurătorilor (timpul mediu de cadru a crescut de până la 4 ori pentru
+toți colectorii simultan) și au fost repetate integral, pe mașina neutilizată.
+
+\section{Experimente, rezultate și discuții}
+\label{sec:rezultate}
+
+\subsection{Experimentul 1: compararea colectorilor (Q1, Q3)}
+
+Tabelul~\ref{tab:gc} prezintă timpii de cadru pentru 4000 de inamici în modul
+naiv, iar Tabelul~\ref{tab:pauses} pauzele GC extrase din log-uri, în același
+interval de 110~s (după excluderea primelor 10~s).
+
+\begin{table}[H]
+\centering
+\caption{Timpul de cadru pentru 4000 de inamici, mod alocare naivă (ms; medii pe 10 rulări).}
+\label{tab:gc}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+GC & Medie & p99 & p99,9 & Max & 1\% low FPS & Cadre $>$16,67~ms \\
+\midrule
+Parallel & 3{,}00 & 6{,}48 & 9{,}12 & 51{,}74 & 137{,}9 & 1{,}9 \\
+G1 & 3{,}25 & 5{,}40 & 9{,}60 & 10{,}91 & 128{,}8 & 0{,}0 \\
+G1 ajustat & 3{,}23 & 5{,}47 & 10{,}61 & 31{,}86 & 122{,}3 & 1{,}0 \\
+ZGC & 3{,}17 & 5{,}05 & 6{,}95 & 9{,}21 & 173{,}4 & 0{,}0 \\
+Shenandoah & 2{,}99 & 4{,}58 & 5{,}86 & 9{,}31 & 201{,}4 & 0{,}0 \\
+Shenandoah gen. & 3{,}05 & 4{,}98 & 6{,}94 & 9{,}21 & 172{,}2 & 0{,}0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Pauzele GC pe rulare (110~s), mod alocare naivă (medii pe 10 rulări).}
+\label{tab:pauses}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+GC & Nr. pauze & Total pauze (ms) & Pauza maximă (ms) \\
+\midrule
+Parallel & 81{,}2 & 262{,}26 & 5{,}30 \\
+G1 & 37{,}8 & 212{,}61 & 6{,}53 \\
+G1 ajustat & 42{,}7 & 222{,}00 & 6{,}23 \\
+ZGC & 261{,}2 & 2{,}28 & 0{,}06 \\
+Shenandoah & 152{,}0 & 20{,}30 & 0{,}96 \\
+Shenandoah gen. & 499{,}0 & 70{,}15 & 1{,}04 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/timeline_naive.pdf}
+\caption{Timpul de cadru pe durata unei rulări tipice (rularea cu p99 median)
+pentru fiecare colector, mod naiv. Triunghiurile marchează pauzele GC de cel
+puțin 1~ms din log-ul JVM. Vârful de la 33~s pentru G1 ajustat nu are nicio
+pauză GC corespunzătoare și provine din sistemul de operare.}
+\label{fig:frametime}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/tail_naive.pdf}
+\caption{Fracția cadrelor mai lente decât o valoare dată (toate cele 10 rulări,
+scală logaritmică pe ambele axe). Diferențele dintre colectori apar doar în coada
+distribuției, sub 1\% din cadre.}
+\label{fig:cdf}
+\end{figure}
+
+\paragraph{Toate configurațiile încap în buget.} Cu 4000 de inamici, timpul
+mediu de cadru este 3,0--3,25~ms pentru toți colectorii, iar cadrele care
+depășesc 16,67~ms sunt cel mult 2 pe rulare, din aproximativ 6600. Diferențele
+importante apar în coada distribuției (Figura~\ref{fig:cdf}): sub 1\% din cadre,
+curbele pentru Parallel și G1 se despart de cele ale colectorilor concurenți.
+
+\paragraph{Corelația cu pauzele GC.} În Figura~\ref{fig:frametime}, fiecare
+vârf de 8--10~ms al lui G1 coincide cu o pauză din log: cadrul obișnuit de
+$\approx$3~ms plus o pauză de colectare a generației tinere de
+$\approx$6~ms. Parallel face de două ori mai multe pauze (81 pe rulare), mai
+scurte (maximum 5,3~ms), dar cu cel mai mare timp total de pauză (262~ms).
+La ZGC, pauza maximă este de 0,06~ms, iar toate pauzele dintr-o rulare însumează
+2,3~ms, de aproape 100 de ori mai puțin decât la G1; vârfurile mici rămase nu mai
+corespund unor pauze, ci lucrului concurent al colectorului.
+
+\paragraph{Coada distribuției.} Colectorii concurenți reduc p99,9 față de G1 cu
+28\% (ZGC, 6,95~ms) și 39\% (Shenandoah, 5,86~ms), iar 1\% low FPS crește de la
+129 (G1) la 173 (ZGC) și 201 (Shenandoah). Parallel are cel mai prost p99
+(6,48~ms), deoarece pauzele sale dese afectează un procent mai mare din cadre.
+
+\paragraph{Costul (Q3).} Pe această mașină, latența redusă nu are un cost vizibil
+în timpul mediu de cadru: Shenandoah (2,99~ms) și Parallel (3,00~ms) au cele mai
+mici valori, ZGC este cu 6\% mai lent, iar G1 cu 9\%. Explicația este numărul mare
+de nuclee: firele colectorilor concurenți rulează în paralel cu jocul fără să
+concureze pentru CPU. Experimentul~4 arată că, la o rată de alocare mai mare,
+diferențele cresc.
+
+\paragraph{Ajustarea G1.} Opțiunea \texttt{-XX:MaxGCPauseMillis=5} nu a scurtat
+pauzele (maximum 6,23 față de 6,53~ms), ci a crescut numărul lor (42,7 față de
+37,8), iar p99,9 s-a înrăutățit ușor. Ținta de 5~ms este sub costul minim al unei
+colectări a generației tinere pentru acest volum de date, deci G1 nu o poate respecta.
+
+\paragraph{Shenandoah generațional.} Modul generațional, nou în Java~25, a făcut
+de trei ori mai multe pauze decât modul clasic (499 față de 152) și are o coadă
+puțin mai lungă (p99,9 de 6,94 față de 5,86~ms). Pentru această aplicație, în care
+512~MiB de date de lungă durată stau în heap încă de la pornire, modul clasic
+rămâne mai potrivit.
+
+\paragraph{Valorile maxime.} Coloana ,,Max'' este media maximului din fiecare
+rulare și este sensibilă la evenimente izolate. Valorile ridicate pentru Parallel
+(51,7~ms) și G1 ajustat (31,9~ms) provin fiecare dintr-o singură rulare, cu un
+blocaj de 422~ms, respectiv 227~ms, pentru care log-ul GC nu conține nicio pauză;
+sunt deci întreruperi ale sistemului de operare, nu ale colectorului.
+
+\subsection{Experimentul 2: warm-up-ul JIT (Q2)}
+
+Experimentul compară, cu același colector (G1), compilarea implicită pe niveluri,
+compilarea doar cu C1 și pornirea dintr-un cache AOT. Figura~\ref{fig:warmup}
+prezintă primele 30~s ale jocului, iar Tabelul~\ref{tab:warmup} rezumă
+faza de pornire și regimul staționar.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/warmup_naive.pdf}
+\caption{Primele 30~s de joc în modul naiv, cu G1 (mediana pe 10 rulări, medie
+mobilă pe 0,5~s). Linia punctată orizontală marchează bugetul de 16,67~ms.}
+\label{fig:warmup}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Faza de warm-up, mod naiv, 4000 de inamici (medii pe 10 rulări, ms).}
+\label{tab:warmup}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & Primul & Max & Medie & Medie & Medie & p99 \\
+Configurație & cadru & 0--2~s & 0--1~s & 1--3~s & staționar & staționar \\
+\midrule
+G1 (implicit)   & 21,4 & 30,8 & 3,92 & 3,19 & 3,11 & 4,68 \\
+G1 + cache AOT  & 15,7 & 25,3 & 4,15 & 2,89 & 3,15 & 4,84 \\
+G1, doar C1     & 12,5 & 25,7 & 4,32 & 4,41 & 6,35 & 10,02 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Durata warm-up-ului.} Primele cadre sunt executate în interpretor și
+durează 12--21~ms, iar în primele două secunde apare un vârf de 25--31~ms, adică
+aproximativ un cadru pierdut per rulare. După circa 2~s, timpul de cadru coboară
+la nivelul regimului staționar; creșterea lentă care urmează (de la 2,4 la 3,1~ms)
+nu ține de JIT, ci de acumularea gloanțelor și particulelor în primele secunde de joc.
+Pentru această aplicație, warm-up-ul JIT este deci scurt: costul real este
+un singur cadru sacadat la pornire.
+
+\paragraph{Cache-ul AOT (Project Leyden).} Pornirea dintr-un cache creat la o
+rulare anterioară reduce durata primului cadru cu 27\% (de la 21,4 la 15,7~ms),
+vârful din primele două secunde cu 18\% și media în intervalul 1--3~s cu 9\%.
+În regim staționar nu există diferență (3,15 față de 3,11~ms, în marja de eroare),
+ceea ce confirmă că cache-ul accelerează doar pornirea și nu schimbă codul final
+produs de C2.
+
+\paragraph{Doar C1.} Oprirea la nivelul C1 face primele cadre mai rapide (12,5~ms
+pentru primul cadru), deoarece codul ajunge mai repede compilat, dar dublează
+timpul mediu de cadru în regim staționar (6,35 față de 3,11~ms) și p99
+(10,0 față de 4,7~ms). În modul cu object pooling, unde codul este format din
+bucle simple pe vectori, diferența scade la 15\% (0,97 față de 0,84~ms).
+Optimizările agresive ale C2 (inlining, analiza de evadare) contează deci cel mai
+mult exact pentru codul care alocă multe obiecte mici.
+
+\subsection{Experimentul 3: object pooling (Q4)}
+
+Experimentul rulează aceeași simulare cu object pooling (Secțiunea~\ref{sec:metodologie}),
+în care actualizarea cadrelor nu mai alocă memorie; singura sursă de alocări rămâne
+streaming-ul datelor de nivel. Figura~\ref{fig:pooling} compară cele două moduri,
+iar Tabelul~\ref{tab:pooled} detaliază modul cu pooling.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/pooling.pdf}
+\caption{Alocare naivă vs. object pooling: timpul mediu de cadru și p99
+(4000 de inamici, medii pe 10 rulări, bare: interval de încredere 95\%).}
+\label{fig:pooling}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Timpul de cadru cu object pooling, 4000 de inamici (ms; medii pe 10 rulări).}
+\label{tab:pooled}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+GC & Medie & p99 & p99,9 & Max & 1\% low FPS & Cadre $>$16,67~ms \\
+\midrule
+Parallel & 0{,}92 & 1{,}62 & 2{,}46 & 23{,}76 & 452{,}1 & 1{,}0 \\
+G1 & 0{,}94 & 1{,}66 & 7{,}14 & 29{,}39 & 390{,}1 & 4{,}4 \\
+G1 ajustat & 0{,}91 & 1{,}60 & 2{,}93 & 9{,}03 & 429{,}8 & 0{,}8 \\
+ZGC & 0{,}96 & 1{,}69 & 2{,}45 & 3{,}49 & 508{,}6 & 0{,}0 \\
+Shenandoah & 0{,}93 & 1{,}55 & 4{,}21 & 12{,}08 & 520{,}9 & 0{,}7 \\
+Shenandoah gen. & 0{,}93 & 1{,}52 & 2{,}08 & 2{,}99 & 575{,}1 & 0{,}0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Pauzele GC pe rulare (110~s) cu object pooling (medii pe 10 rulări).}
+\label{tab:pauses-pooled}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+GC & Nr. pauze & Total pauze (ms) & Pauza maximă (ms) \\
+\midrule
+Parallel & 1{,}0 & 22{,}62 & 22{,}62 \\
+G1 & 1{,}0 & 22{,}79 & 22{,}79 \\
+G1 ajustat & 5{,}0 & 35{,}00 & 7{,}89 \\
+ZGC & 10{,}3 & 0{,}09 & 0{,}02 \\
+Shenandoah & 0{,}0 & 0{,}00 & 0{,}00 \\
+Shenandoah gen. & 0{,}0 & 0{,}00 & 0{,}00 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Efectul asupra timpului de cadru.} Pooling-ul reduce timpul mediu de
+cadru cu aproximativ 70\% pentru toți colectorii (de exemplu, de la 3,25 la 0,94~ms
+pentru G1 și de la 3,17 la 0,96~ms pentru ZGC), iar p99 scade la 1,5--1,7~ms.
+Câștigul este mai mare decât diferența dintre cel mai bun și cel mai prost colector
+din Experimentul~1 și face diferențele de medie dintre colectori neglijabile
+(0,91--0,96~ms). Câștigul nu provine doar din GC: codul cu vectori de primitive
+este și mult mai rapid în sine, fără indirectări și cu acces secvențial la memorie.
+
+\paragraph{Mai puține pauze, dar mai lungi.} Activitatea GC aproape dispare:
+G1 și Parallel fac o singură pauză în intervalul măsurat, Shenandoah niciuna, iar
+ZGC aproximativ 10 cicluri cu pauze de 0,02~ms. Rezultatul neașteptat este că
+această unică pauză este de 3--4 ori mai lungă decât în modul naiv: 22,8~ms pentru G1
+(față de 6,5~ms) și 22,6~ms pentru Parallel. Generația tânără se umple acum lent,
+în mare parte cu chunk-uri de nivel care sunt încă folosite, astfel încât
+colectarea găsește mult mai multe obiecte vii de copiat decât în modul naiv, unde
+aproape tot conținutul generației tinere este gunoi. Durata unei colectări a
+generației tinere depinde de volumul datelor vii, nu de cel al gunoiului, deci
+aceeași cantitate de date de nivel, colectată o singură dată, costă mai mult. Pauza depășește bugetul și produce exact un cadru pierdut
+în fiecare rulare (Figura~\ref{fig:timeline-pooled}). Cu
+\texttt{MaxGCPauseMillis=5}, G1 împarte aceeași muncă în 5 pauze de cel mult
+7,9~ms, care nu mai depășesc bugetul; aici ajustarea are efectul dorit.
+ZGC și Shenandoah generațional nu au niciun cadru peste buget.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/timeline_pooled.pdf}
+\caption{Timpul de cadru cu object pooling, rularea tipică pentru fiecare colector.
+G1 și Parallel au câte o singură pauză lungă (22--24~ms); G1 ajustat o împarte în
+mai multe pauze scurte.}
+\label{fig:timeline-pooled}
+\end{figure}
+
+Valorile p99,9 mai mari pentru G1 (7,14~ms) și Shenandoah (4,21~ms) din
+Tabelul~\ref{tab:pooled} provin din trei rulări cu blocaje ale sistemului de
+operare (15, 21 și 7 cadre lente consecutive), fără nicio pauză GC în acel interval.
+
+\subsection{Experimentul 4: scalabilitate}
+
+Experimentul crește numărul de inamici de la 2000 la 8000, în modul naiv, deci
+crește și rata de alocare. Figura~\ref{fig:scaling} arată evoluția p99, iar
+Tabelul~\ref{tab:scaling} detaliază cazul cel mai solicitant.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/scaling_naive.pdf}
+\caption{p99 al timpului de cadru în funcție de numărul de inamici (mod naiv,
+medie pe 5 rulări, bare: interval de încredere 95\%).}
+\label{fig:scaling}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Timpul de cadru pentru 8000 de inamici, mod naiv (ms; medii pe 5 rulări).}
+\label{tab:scaling}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+GC & Medie & p99 & p99,9 & Max & 1\% low FPS & Cadre $>$16,67~ms \\
+\midrule
+Parallel & 6{,}56 & 9{,}89 & 11{,}08 & 11{,}91 & 96{,}1 & 0{,}0 \\
+G1 & 9{,}35 & 14{,}52 & 23{,}92 & 120{,}30 & 58{,}2 & 2{,}8 \\
+G1 ajustat & 9{,}46 & 13{,}92 & 16{,}42 & 17{,}95 & 66{,}6 & 1{,}6 \\
+ZGC & 7{,}31 & 10{,}07 & 11{,}82 & 14{,}98 & 91{,}3 & 0{,}0 \\
+Shenandoah & 6{,}76 & 8{,}76 & 12{,}61 & 15{,}18 & 95{,}5 & 0{,}0 \\
+Shenandoah gen. & 7{,}10 & 11{,}22 & 14{,}10 & 16{,}95 & 80{,}9 & 0{,}6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Pauzele nu cresc cu sarcina.} Pauza maximă rămâne practic constantă la
+toate cele patru dimensiuni: sub 0,1~ms pentru ZGC, 0,6--1,1~ms pentru Shenandoah,
+4,4--5,2~ms pentru Parallel și 6--8~ms pentru G1. Crește în schimb numărul lor
+(de exemplu, de la 91 la 203 cicluri ZGC pe rulare, între 2000 și 8000 de inamici),
+odată cu rata de alocare.
+
+\paragraph{Costul de throughput.} La 2000 de inamici, timpul mediu de cadru este
+aproape identic pentru toți colectorii (1,40--1,57~ms). La 8000, diferențele devin mari:
+Parallel are cel mai mic timp mediu (6,56~ms), Shenandoah este cu 3\% mai lent,
+ZGC cu 11\%, iar G1 cu 43\% (9,35~ms). Pentru G1, timpul suplimentar nu provine
+din pauze (cel mult 8~ms, de aproximativ 36 de ori pe rulare), ci din lucrul
+făcut în paralel cu jocul; o ipoteză plauzibilă este costul barierelor de scriere
+la reconstruirea grilei spațiale, care trebuie verificată prin profilare.
+
+\paragraph{Coada distribuției.} Parallel are cel mai prost p99 la sarcină mică
+(4,0~ms la 2000 de inamici, de două ori mai mult decât restul), deoarece pauzele
+sale de $\approx$5~ms domină cadrele de 1,5~ms. La sarcină mare, situația se
+inversează: G1 și G1 ajustat ajung la p99 de 14--14,5~ms, aproape de buget, iar
+1\% low FPS scade la 58--67, față de 91--96 pentru Parallel, ZGC și Shenandoah.
+Shenandoah (non-generațional) are cel mai bun p99 la toate cele patru dimensiuni.
+Valoarea maximă de 120~ms pentru G1 provine dintr-o singură rulare, în care un
+blocaj de 536~ms a apărut fără nicio pauză GC în log în acel interval, deci este o
+întrerupere a sistemului de operare, nu a colectorului.
+
+\subsection{Discuție generală}
+
+\begin{itemize}
+  \item[\textbf{Q1.}] Colectorul nu schimbă timpul tipic de cadru, ci coada
+        distribuției. Colectorii concurenți (ZGC, Shenandoah) reduc pauzele de la
+        5--8~ms la sub 1~ms, iar p99,9 cu 28--39\% față de G1. Pentru 4000 de
+        inamici, toate configurațiile rămân însă în bugetul de 16,67~ms; diferențele
+        devin vizibile pentru jucător abia la sarcină mare (Experimentul~4), unde
+        1\% low FPS scade la 58 pentru G1, față de 91--96 pentru ZGC, Shenandoah și Parallel.
+  \item[\textbf{Q2.}] Warm-up-ul JIT durează aproximativ 2~s și costă un singur
+        cadru lent la pornire. Un cache AOT (Project Leyden) scurtează primul cadru
+        cu 27\%, fără efect ulterior, iar renunțarea la C2 dublează timpul de cadru.
+        Pentru un joc, warm-up-ul este o problemă minoră comparativ cu GC-ul și poate
+        fi ascuns într-un ecran de încărcare.
+  \item[\textbf{Q3.}] Pe un procesor cu 24 de fire de execuție, colectorii cu
+        pauze mici nu au crescut timpul mediu de cadru la sarcină moderată
+        (Shenandoah a avut chiar cea mai mică medie). La sarcină mare, ZGC a fost cu
+        11\% mai lent decât Parallel, iar G1 cu 43\%. Consumul de CPU și de memorie
+        nu a fost măsurat direct (Secțiunea~\ref{sec:limitari}).
+  \item[\textbf{Q4.}] Object pooling a redus timpul mediu de cadru cu
+        $\approx$70\% pentru toți colectorii, un efect mai mare decât al oricărei
+        schimbări de colector. Totuși, nu elimină complet problema: datele care nu
+        pot fi refolosite produc rar o pauză lungă (22--24~ms) la G1 și Parallel,
+        pe care doar colectorii concurenți sau o țintă de pauză mai mică o evită.
+\end{itemize}
+
+\paragraph{Recomandări practice.} Pentru un joc Java care alocă mult, primul pas
+este reducerea alocărilor în bucla de joc (pooling, structuri de date pe vectori de
+primitive); al doilea este alegerea unui colector concurent: Shenandoah (într-unul
+dintre cele două moduri) a avut cel mai bun p99 în toate experimentele, iar ZGC cele
+mai scurte pauze. G1, colectorul
+implicit, este o alegere acceptabilă la sarcină mică, dar este primul care se
+apropie de buget când numărul de entități crește. Opțiunea \texttt{MaxGCPauseMillis}
+merită testată, dar nu ajută dacă ținta este sub costul minim al unei colectări.
+
+\section{Limitări și direcții viitoare}
+\label{sec:limitari}
+
+\begin{itemize}
+  \item Experimentele au fost rulate pe o singură mașină, cu 24 de fire de execuție;
+        rezultatele pot diferi pe procesoare cu mai puține nuclee, unde colectorii
+        concurenți (ZGC, Shenandoah) concurează cu jocul pentru CPU și avantajul lor
+        se poate reduce.
+  \item Simularea este sintetică și nu desenează; un joc real are și randare,
+        încărcare de resurse, sunet și rețea, iar timpul măsurat nu include
+        întârzierile driverului grafic și ale afișajului.
+  \item Măsurătorile au fost făcute pe Windows, pe un laptop, unde sistemul de
+        operare poate întrerupe procesul independent de JVM. Un astfel de blocaj
+        (536~ms, Experimentul~4) a fost identificat prin lipsa unei pauze GC
+        corespunzătoare în log. Rulările afectate vizibil de alte aplicații au fost
+        repetate, dar întreruperile scurte ale sistemului nu pot fi excluse complet.
+  \item Utilizarea CPU și memoria ocupată nu au fost măsurate, deci costul
+        colectorilor concurenți apare doar indirect, prin timpul mediu de cadru.
+  \item Cauza timpului mediu mai mare al G1 la sarcină mare (Experimentul~4)
+        este doar o ipoteză și nu a fost verificată prin profilare.
+\end{itemize}
+
+\noindent\textbf{Direcții viitoare:} repetarea experimentelor pe un procesor cu
+4--6 nuclee și pe Linux; testarea pe un joc real (de exemplu un server Minecraft);
+compararea cu GraalVM Native Image pentru faza de pornire; analiza Project Valhalla
+(\emph{value classes}), care poate elimina o mare parte din alocările de vectori
+imutabili fără a renunța la stilul de programare naiv; compararea cu un motor de
+joc nativ (C++) ca referință.
+
+\section{Concluzii}
+\label{sec:concluzii}
+
+Acest articol a analizat experimental modul în care Garbage Collector-ul și
+compilatorul JIT influențează stabilitatea cadrelor într-un joc scris în Java,
+folosind o simulare 2D cu până la 8000 de inamici, rulată de 300 de ori pe Java~25.
+Rezultatele arată că alegerea colectorului contează mai ales pentru cadrele rare și
+lente: ZGC și Shenandoah reduc pauzele la sub 1~ms și p99,9 cu până la 39\% față
+de G1, colectorul implicit, care este și primul care se apropie de bugetul de
+16,67~ms când sarcina crește. Warm-up-ul JIT este scurt (aproximativ 2~s) și are un
+impact minor. Cea mai mare îmbunătățire nu vine însă din configurarea JVM, ci din cod:
+object pooling a redus timpul mediu de cadru cu aproximativ 70\%. Recomandarea pentru
+dezvoltatorii de jocuri în Java este, așadar, reducerea alocărilor în bucla de joc,
+combinată cu un colector concurent, Shenandoah sau ZGC.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
